@@ -89,8 +89,33 @@ export default async function (message) {
         } else {
             const match = btnArgs.match(/^([A-Za-z0-9_]+)\s*-\s*(.+?)\s*-\s*(url|copy|callback_data|cb)\s*-\s*(.+?)\s*-\s*(r|b|g|n)(?:\s*-\s*(.*))?$/i);
             if (match) {
-                const [_, btnId, name, btnType, content, color, emojiId = 'null'] = match;
+                const [_, btnId, name, btnType, content, color, rawEmoji = ''] = match;
                 const finalType = btnType.toLowerCase() === 'cb' ? 'callback_data' : btnType.toLowerCase();
+
+                let emojiId = 'null';
+                const emojiArg = rawEmoji.trim();
+
+                if (emojiArg && emojiArg.toLowerCase() !== 'null') {
+                    const origText = message.text || '';
+                    const emojiArgStart = origText.trimEnd().length - emojiArg.length;
+                    const customEmojiEntity = message.entities?.find(
+                        e => e.type === 'custom_emoji' && e.offset >= emojiArgStart
+                    );
+
+                    if (customEmojiEntity) {
+                        emojiId = customEmojiEntity.custom_emoji_id;
+                    } else if (/^\d+$/.test(emojiArg)) {
+                        emojiId = emojiArg;
+                    } else {
+                        await api.sendMessage({
+                            chat_id: chatId,
+                            message_thread_id: threadId,
+                            text: `⚠️ الإيموجي المرسل عادي وليس إيموجي مميز (Custom Emoji)، يرجى إرسال إيموجي مميز أو كتابة الآيدي الرقمي.`
+                        });
+                        return;
+                    }
+                }
+
                 await db.insert(custom_buttons).values({ btnId, name, btnType: finalType, content, color: color.toLowerCase(), emojiId })
                       .onConflictDoUpdate({ target: custom_buttons.btnId, set: { name, btnType: finalType, content, color: color.toLowerCase(), emojiId } }).run();
                 await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `✅ تم حفظ الزر: ${btnId}` });
@@ -130,14 +155,14 @@ export default async function (message) {
         else if (replyTo.animation) { fileId = replyTo.animation.file_id; fileType = 'animation'; }
 
         await db.insert(replies).values({ word, content, fileId, fileType, entities }).onConflictDoUpdate({ target: replies.word, set: { content, fileId, fileType, entities } }).run();
-        await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `✅ تم حفظ الرد: ${word}` });
+        await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `<tg-emoji emoji-id='5206607081334906820'>✔️</tg-emoji> تم حفظ الرد: ${word}`, parse_mode: 'HTML'  });
         return;
     }
 
     if (text.startsWith('/del ')) {
         const word = text.substring(5).trim();
         await db.delete(replies).where(eq(replies.word, word)).run();
-        await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `✅ تم الحذف.` });
+        await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `<tg-emoji emoji-id='5206607081334906820'>✔️</tg-emoji> تم الحذف.`, parse_mode: 'HTML'  });
         return;
     }
 
@@ -145,7 +170,7 @@ export default async function (message) {
         const allReps = await db.select().from(replies).all();
         if (allReps.length === 0) { await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: 'لا توجد ردود محفوظة.' }); return; }
         const listText = allReps.map(r => `• <code>${r.word}</code> (${r.fileType || 'text'})`).join('\n');
-        await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `💬 الردود المحفوظة:\n${listText}`, parse_mode: 'HTML' });
+        await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `<tg-emoji emoji-id='5443038326535759644'>💬</tg-emoji> الردود المحفوظة:\n${listText}`, parse_mode: 'HTML' });
         return;
     }
 
