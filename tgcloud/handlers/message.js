@@ -76,7 +76,7 @@ export default async function (message) {
             const b = await db.select().from(custom_buttons).where(eq(custom_buttons.btnId, previewId)).get();
             if (!b) { await api.sendMessage({ chat_id: chatId, message_thread_id: threadId, text: `⚠️ الزر غير موجود.` }); return; }
 
-            const infoText = `🎛 معلومات الزر:\n\n` +
+            const infoText = `<tg-emoji emoji-id='5361741454685256344'>🎮</tg-emoji> معلومات الزر:\n\n` +
                              `• ايدي الزر: <code>${b.btnId}</code>\n` +
                              `• نوع الزر: ${b.btnType}\n` +
                              `• اسم الزر: ${b.name}\n` +
