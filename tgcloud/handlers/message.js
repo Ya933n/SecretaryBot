@@ -16,10 +16,10 @@ export default async function (message) {
     const msgId = message.message_id;
 
     let text = message.text || '';
-    
-    // إذا كان النص عبارة عن أمر، نقوم بقص أي شيء يأتي بعد علامة @
+
+    // حذف يوزرنيم البوت الملتصق بالأمر فقط مع الإبقاء على المعاملات بعده
     if (text.startsWith('/')) {
-        text = text.split('@')[0];
+        text = text.replace(/^(\/[a-zA-Z0-9_]+)@[a-zA-Z0-9_]+/, '$1');
     }
 
 
