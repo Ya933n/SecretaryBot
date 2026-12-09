@@ -1,7 +1,7 @@
 import { api, db } from 'sdk';
 import { eq } from 'sdk/db';
 import { replies, users_topics, msg_map, app_settings, inbox_notifications, custom_buttons, thread_cooldowns } from '../schema.js';
-import { sendRichMessage, parseAndBuildKeyboard, mirrorMessage } from '../lib/utils.js';
+import { sendRichMessage, parseAndBuildKeyboard, mirrorMessage, parseStoryCommand, publishBusinessStory, buildStorySuccessMessage, formatStoryError } from '../lib/utils.js';
 
 import { OWNER_ID } from '../lib/config.js';
 
@@ -306,6 +306,92 @@ export default async function (message) {
             await api.deleteMessage({ chat_id: chatId, message_id: msgId });
         } catch (err) {
             console.error("Reminder error:", err);
+        }
+        return;
+    }
+
+    // ===================================
+    // نظام نشر الستوري لحساب الأعمال (بالرد على صورة أو فيديو بكلمة: ستوري 24 أو ستوري 48)
+    // ===================================
+    const storyCmd = parseStoryCommand(message.text || '', message.entities);
+    if (storyCmd.isStoryCmd) {
+        const replyTarget = message.reply_to_message || message.external_reply;
+        if (!replyTarget) {
+            await api.sendMessage({
+                chat_id: chatId,
+                message_thread_id: threadId,
+                text: '⚠️ يرجى الرد على صورة أو فيديو لنشره كستوري.\nمثال: <code>ستوري 24</code> أو <code>ستوري 48</code>',
+                parse_mode: 'HTML'
+            });
+            return;
+        }
+
+        if (!storyCmd.validPeriod) {
+            await api.sendMessage({
+                chat_id: chatId,
+                message_thread_id: threadId,
+                text: '⚠️ مدة الستوري غير مدعومة! الساعات المتاحة هي: <b>24</b> أو <b>48</b> (أو 6 / 12).\nمثال: <code>ستوري 24</code> أو <code>ستوري 48</code>',
+                parse_mode: 'HTML'
+            });
+            return;
+        }
+
+        let statusMsg = null;
+        try {
+            statusMsg = await api.sendMessage({
+                chat_id: chatId,
+                message_thread_id: threadId,
+                text: `⏳ جاري تحضير ونشر الستوري لمدة ${storyCmd.hours} ساعة...`
+            });
+        } catch (e) {}
+
+        try {
+            const { postedStory, mediaKind } = await publishBusinessStory({
+                bizConnectionId,
+                replyTo: replyTarget,
+                storyCmd
+            });
+            const { text: okText, replyMarkup } = buildStorySuccessMessage(postedStory, mediaKind, storyCmd);
+
+            if (statusMsg?.message_id) {
+                await api.editMessageText({
+                    chat_id: chatId,
+                    message_id: statusMsg.message_id,
+                    text: okText,
+                    parse_mode: 'HTML',
+                    reply_markup: replyMarkup
+                });
+            } else {
+                await api.sendMessage({
+                    chat_id: chatId,
+                    message_thread_id: threadId,
+                    text: okText,
+                    parse_mode: 'HTML',
+                    reply_markup: replyMarkup
+                });
+            }
+        } catch (err) {
+            console.error("Post story error:", err);
+            const errHtml = formatStoryError(err);
+            if (statusMsg?.message_id) {
+                try {
+                    await api.editMessageText({
+                        chat_id: chatId,
+                        message_id: statusMsg.message_id,
+                        text: errHtml,
+                        parse_mode: 'HTML'
+                    });
+                } catch (e) {}
+            } else {
+                try {
+                    await api.sendMessage({
+                        chat_id: chatId,
+                        message_thread_id: threadId,
+                        text: errHtml,
+                        parse_mode: 'HTML'
+                    });
+                } catch (e) {}
+            }
         }
         return;
     }

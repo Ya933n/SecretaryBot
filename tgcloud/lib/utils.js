@@ -1,4 +1,4 @@
-import { api, db } from 'sdk';
+import { api, db, InputFile } from 'sdk';
 import { eq } from 'sdk/db';
 import { custom_buttons } from '../schema.js';
 
@@ -539,3 +539,316 @@ export function getForwardOriginText(msg) {
     return null;
 }
 
+// ==========================================
+// 5. محرك نشر الستوري لحساب الأعمال (Stories)
+// ==========================================
+function normalizeDigits(str = '') {
+    return String(str)
+        .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660))
+        .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06F0));
+}
+
+export function parseStoryCommand(rawText, rawEntities = null) {
+    if (!rawText || typeof rawText !== 'string') return { isStoryCmd: false };
+
+    const nlIndex = rawText.indexOf('\n');
+    const firstLineRaw = nlIndex === -1 ? rawText : rawText.slice(0, nlIndex);
+    const firstLine = normalizeDigits(firstLineRaw).trim();
+
+    // يدعم: ستوري 24 / ستوري 48 / ستوري + 24 / !ستوري 24 / .ستوري 48 / ستوري 24 تثبيت / /story 24
+    const cmdRegex = /^(?:[!./])?(?:ستوري|story)(?:@[a-zA-Z0-9_]+)?(?:\s*\+?\s*([0-9]+)\s*(?:ساعة|ساعه|ساعات|س|h|hr|hrs)?)?(?:\s+(تثبيت|حفظ|pin))?$/i;
+    const match = firstLine.match(cmdRegex);
+    if (!match) return { isStoryCmd: false };
+
+    const STORY_PERIODS = {
+        6: 21600,
+        12: 43200,
+        24: 86400,
+        48: 172800
+    };
+
+    const hours = match[1] ? Number(match[1]) : 24;
+    const activePeriod = STORY_PERIODS[hours] || null;
+    if (!activePeriod) {
+        return {
+            isStoryCmd: true,
+            validPeriod: false,
+            requestedHours: hours
+        };
+    }
+
+    const pinToProfile = Boolean(match[2]);
+
+    let customCaption = null;
+    let customEntities = undefined;
+
+    if (nlIndex !== -1) {
+        const afterNl = rawText.slice(nlIndex + 1);
+        const leadingSpaces = afterNl.length - afterNl.trimStart().length;
+        const trimmedCaption = afterNl.trim();
+        const captionStartOffset = nlIndex + 1 + leadingSpaces;
+        customCaption = trimmedCaption.slice(0, 2048);
+
+        if (customCaption.length > 0 && Array.isArray(rawEntities)) {
+            const shifted = [];
+            for (const e of rawEntities) {
+                const eStart = e.offset;
+                const eEnd = e.offset + e.length;
+                if (eEnd > captionStartOffset && eStart < captionStartOffset + customCaption.length) {
+                    const newOffset = Math.max(0, eStart - captionStartOffset);
+                    const newEnd = Math.min(customCaption.length, eEnd - captionStartOffset);
+                    if (newEnd > newOffset) {
+                        shifted.push({ ...e, offset: newOffset, length: newEnd - newOffset });
+                    }
+                }
+            }
+            if (shifted.length > 0) customEntities = shifted;
+        }
+    }
+
+    return {
+        isStoryCmd: true,
+        validPeriod: true,
+        hours,
+        activePeriod,
+        pinToProfile,
+        customCaption,
+        customEntities
+    };
+}
+
+export function extractStoryMedia(replyTo) {
+    if (!replyTo || typeof replyTo !== 'object') return null;
+
+    if (Array.isArray(replyTo.photo) && replyTo.photo.length > 0) {
+        const best = replyTo.photo[replyTo.photo.length - 1];
+        return {
+            kind: 'photo',
+            fileId: best.file_id,
+            fileSize: best.file_size || 0,
+            fileName: 'story.jpg',
+            mimeType: 'image/jpeg'
+        };
+    }
+
+    if (replyTo.video && replyTo.video.file_id) {
+        const v = replyTo.video;
+        const rawName = v.file_name || 'story.mp4';
+        const fileName = /\.[a-z0-9]+$/i.test(rawName) ? rawName : `${rawName}.mp4`;
+        return {
+            kind: 'video',
+            fileId: v.file_id,
+            fileSize: v.file_size || 0,
+            fileName,
+            mimeType: v.mime_type || 'video/mp4',
+            duration: v.duration,
+            isAnimation: false
+        };
+    }
+
+    if (replyTo.animation && replyTo.animation.file_id) {
+        const a = replyTo.animation;
+        const rawName = a.file_name || 'story.mp4';
+        const fileName = /\.mp4$/i.test(rawName) ? rawName : 'story.mp4';
+        return {
+            kind: 'video',
+            fileId: a.file_id,
+            fileSize: a.file_size || 0,
+            fileName,
+            mimeType: 'video/mp4',
+            duration: a.duration,
+            isAnimation: true
+        };
+    }
+
+    if (replyTo.video_note && replyTo.video_note.file_id) {
+        const vn = replyTo.video_note;
+        return {
+            kind: 'video',
+            fileId: vn.file_id,
+            fileSize: vn.file_size || 0,
+            fileName: 'story.mp4',
+            mimeType: 'video/mp4',
+            duration: vn.duration,
+            isAnimation: false
+        };
+    }
+
+    if (replyTo.document && replyTo.document.file_id) {
+        const d = replyTo.document;
+        const mime = (d.mime_type || '').toLowerCase();
+        const fName = (d.file_name || '').toLowerCase();
+
+        if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp)$/.test(fName)) {
+            return {
+                kind: 'photo',
+                fileId: d.file_id,
+                fileSize: d.file_size || 0,
+                fileName: d.file_name || 'story.jpg',
+                mimeType: d.mime_type || 'image/jpeg'
+            };
+        }
+
+        if (mime.startsWith('video/') || /\.(mp4|mov|m4v)$/.test(fName)) {
+            return {
+                kind: 'video',
+                fileId: d.file_id,
+                fileSize: d.file_size || 0,
+                fileName: d.file_name || 'story.mp4',
+                mimeType: d.mime_type || 'video/mp4',
+                duration: undefined,
+                isAnimation: false
+            };
+        }
+    }
+
+    // دعم احتياطي في حال كانت الوسائط داخل Rich Message
+    if (replyTo.rich_message && Array.isArray(replyTo.rich_message.blocks)) {
+        for (const block of replyTo.rich_message.blocks) {
+            if (block.type === 'photo' || block.photo) {
+                const fid = extractFileId(block.photo || block.media);
+                if (fid) return { kind: 'photo', fileId: fid, fileSize: 0, fileName: 'story.jpg', mimeType: 'image/jpeg' };
+            }
+            if (block.type === 'video' || block.video) {
+                const fid = extractFileId(block.video || block.media);
+                if (fid) return { kind: 'video', fileId: fid, fileSize: 0, fileName: 'story.mp4', mimeType: 'video/mp4', isAnimation: false };
+            }
+        }
+    }
+
+    return null;
+}
+
+export async function publishBusinessStory({ bizConnectionId, replyTo, storyCmd }) {
+    if (!bizConnectionId) {
+        const err = new Error('NO_BIZ_CONNECTION');
+        err.userMessage = '⚠️ لم يتم العثور على اتصال أعمال نشط. تأكد من ربط البوت بحساب تيليجرام للأعمال أولاً.';
+        throw err;
+    }
+
+    const media = extractStoryMedia(replyTo);
+    if (!media) {
+        const err = new Error('NO_STORY_MEDIA');
+        err.userMessage = '⚠️ الرسالة المردود عليها لا تحتوي على صورة أو فيديو لنشره كستوري.';
+        throw err;
+    }
+
+    if (media.kind === 'photo' && media.fileSize > 10 * 1024 * 1024) {
+        const err = new Error('PHOTO_TOO_BIG');
+        err.userMessage = '⚠️ حجم الصورة يتجاوز الحد الأقصى المسموح به للستوري (10 ميجابايت).';
+        throw err;
+    }
+
+    if (media.fileSize > 20 * 1024 * 1024) {
+        const err = new Error('FILE_TOO_BIG');
+        err.userMessage = '⚠️ حجم الفيديو يتجاوز الحد الأقصى المسموح لتحميل البوتات في تيليجرام (20 ميجابايت).';
+        throw err;
+    }
+
+    const bytes = await api.getFileContent(media.fileId);
+
+    let content;
+    if (media.kind === 'photo') {
+        content = {
+            type: 'photo',
+            photo: new InputFile(bytes, media.fileName, { type: media.mimeType })
+        };
+    } else {
+        content = {
+            type: 'video',
+            video: new InputFile(bytes, media.fileName, { type: media.mimeType })
+        };
+        if (typeof media.duration === 'number' && media.duration > 0 && media.duration <= 60) {
+            content.duration = media.duration;
+        }
+        if (media.isAnimation) {
+            content.is_animation = true;
+        }
+    }
+
+    let finalCaption = undefined;
+    let finalEntities = undefined;
+
+    if (storyCmd.customCaption !== null) {
+        if (storyCmd.customCaption.length > 0) {
+            finalCaption = storyCmd.customCaption;
+            finalEntities = storyCmd.customEntities;
+        }
+    } else if (replyTo.caption) {
+        finalCaption = replyTo.caption.slice(0, 2048);
+        finalEntities = trimEntities(replyTo.caption_entities, finalCaption.length);
+    }
+
+    const storyParams = {
+        business_connection_id: bizConnectionId,
+        content,
+        active_period: storyCmd.activePeriod,
+        post_to_chat_page: Boolean(storyCmd.pinToProfile)
+    };
+
+    if (finalCaption) {
+        storyParams.caption = finalCaption;
+        if (Array.isArray(finalEntities) && finalEntities.length > 0) {
+            storyParams.caption_entities = finalEntities;
+        }
+    }
+
+    const postedStory = await api.postStory(storyParams);
+    return { postedStory, mediaKind: media.kind };
+}
+
+export function buildStorySuccessMessage(postedStory, mediaKind, storyCmd) {
+    const mediaLabel = mediaKind === 'video' ? 'فيديو 🎬' : 'صورة 🖼';
+    const pinLabel = storyCmd.pinToProfile ? '\n• التثبيت في الملف الشخصي: مفعل 📌' : '';
+    const text = `✅ <b>تم نشر الستوري بنجاح!</b>\n\n` +
+                 `• النوع: ${mediaLabel}\n` +
+                 `• المدة: ${storyCmd.hours} ساعة` +
+                 pinLabel;
+
+    const inline_keyboard = [];
+    const sChat = postedStory?.chat;
+    const sId = postedStory?.id;
+
+    if (sChat?.username && sId) {
+        inline_keyboard.push([{
+            text: 'رؤية الستوري',
+            url: `https://t.me/${sChat.username}/s/${sId}`,
+            icon_custom_emoji_id: '5886455371559604605'
+        }]);
+    }
+    if (sId) {
+        inline_keyboard.push([{
+            text: 'حذف الستوري',
+            callback_data: `delstory_${sId}`,
+            style: 'danger',
+            icon_custom_emoji_id: '6021413766669801212'
+        }]);
+    }
+
+    return {
+        text,
+        replyMarkup: inline_keyboard.length > 0 ? { inline_keyboard } : undefined
+    };
+}
+
+export function formatStoryError(err) {
+    if (err?.userMessage) return err.userMessage;
+
+    const desc = String(err?.description || err?.message || err || 'خطأ غير معروف');
+    const upper = desc.toUpperCase();
+
+    if (upper.includes('RIGHT') || upper.includes('MANAGE_STORIES') || desc.toLowerCase().includes('not enough rights')) {
+        return `⚠️ البوت لا يمتلك صلاحية إدارة القصص!\nيرجى الدخول إلى: <b>إعدادات تيليجرام &gt; تيليجرام للأعمال &gt; البوتات (Chatbots)</b> وتفعيل صلاحية <b>إدارة القصص (Manage Stories)</b>.`;
+    }
+    if (upper.includes('STORIES_TOO_MUCH') || upper.includes('STORY_SEND_FLOOD')) {
+        return `⚠️ تم الوصول إلى الحد الأقصى المسموح به لنشر القصص في حسابك حالياً.`;
+    }
+    if (upper.includes('FILE IS TOO BIG')) {
+        return `⚠️ حجم الملف كبير جداً ولا يمكن للبوت تحميله (الحد الأقصى 20 ميجابايت للفيديو و10 ميجابايت للصور).`;
+    }
+    if (upper.includes('PHOTO_INVALID_DIMENSIONS') || upper.includes('VIDEO_FILE_INVALID')) {
+        return `⚠️ رفض تيليجرام أبعاد أو صيغة الملف للستوري (يفضل للصور أبعاد 1080×1920 وللفيديو MP4 بأبعاد 720×1280).\n<code>${escapeHtml(desc)}</code>`;
+    }
+
+    return `⚠️ تعذر نشر الستوري:\n<code>${escapeHtml(desc)}</code>`;
+}

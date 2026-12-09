@@ -1,7 +1,7 @@
 import { api, db } from 'sdk';
 import { eq, sql } from 'sdk/db';
 import { replies, users_topics, msg_map, app_settings, inbox_notifications, thread_cooldowns } from '../schema.js';
-import { sendRichMessage, mirrorMessage, getForwardOriginText } from '../lib/utils.js';
+import { sendRichMessage, mirrorMessage, getForwardOriginText, parseStoryCommand, publishBusinessStory, buildStorySuccessMessage, formatStoryError } from '../lib/utils.js';
 
 import { OWNER_ID } from '../lib/config.js';
 
@@ -76,6 +76,80 @@ export default async function (business_message) {
     if (!connRecord || connRecord.value !== connectionId) return;
 
     if (sender_id === OWNER_ID) {
+        const rawOwnerText = business_message.text || business_message.caption || '';
+        const rawOwnerEntities = business_message.entities || business_message.caption_entities || null;
+        const replyTarget = business_message.reply_to_message || business_message.external_reply;
+        const storyCmd = parseStoryCommand(rawOwnerText, rawOwnerEntities);
+
+        // نشر الستوري من داخل محادثات الأعمال (للمالك فقط بالرد على صورة أو فيديو)
+        if (storyCmd.isStoryCmd && replyTarget) {
+            if (!(await acquireLock(`slock_${chatId}_${msgId}`, 60000))) return;
+
+            // محاولة حذف رسالة الأمر من محادثة العميل لإبقائها نظيفة
+            try {
+                await api.deleteBusinessMessages({
+                    business_connection_id: connectionId,
+                    message_ids: [Number(msgId)]
+                });
+            } catch (e) {}
+
+            // توجيه إشعار النجاح أو الخطأ إلى مجموعة الإدارة (أو خاص البوت كاحتياط) دون إزعاج العميل
+            const grpRec = await db.select().from(app_settings).where(eq(app_settings.key, 'admin_group')).get();
+            const adminGrpId = grpRec ? grpRec.value : null;
+            let notifyThreadId = undefined;
+            if (adminGrpId) {
+                const tRec = await db.select().from(users_topics).where(eq(users_topics.userId, chatId)).get();
+                if (tRec && tRec.threadId) notifyThreadId = tRec.threadId;
+            }
+
+            async function notifyOwner(payload) {
+                const targetChat = adminGrpId || OWNER_ID;
+                try {
+                    return await api.sendMessage({
+                        chat_id: targetChat,
+                        ...(adminGrpId && notifyThreadId ? { message_thread_id: notifyThreadId } : {}),
+                        ...payload
+                    });
+                } catch (e) {
+                    if (adminGrpId && notifyThreadId) {
+                        try {
+                            return await api.sendMessage({ chat_id: adminGrpId, ...payload });
+                        } catch (e2) {}
+                    }
+                }
+                return null;
+            }
+
+            if (!storyCmd.validPeriod) {
+                await notifyOwner({
+                    text: '⚠️ مدة الستوري غير مدعومة! الساعات المتاحة هي: <b>24</b> أو <b>48</b> (أو 6 / 12).\nمثال: <code>ستوري 24</code> أو <code>ستوري 48</code>',
+                    parse_mode: 'HTML'
+                });
+                return;
+            }
+
+            try {
+                const { postedStory, mediaKind } = await publishBusinessStory({
+                    bizConnectionId: connectionId,
+                    replyTo: replyTarget,
+                    storyCmd
+                });
+                const { text: okText, replyMarkup } = buildStorySuccessMessage(postedStory, mediaKind, storyCmd);
+                await notifyOwner({
+                    text: okText,
+                    parse_mode: 'HTML',
+                    reply_markup: replyMarkup
+                });
+            } catch (err) {
+                console.error("Business chat post story error:", err);
+                await notifyOwner({
+                    text: formatStoryError(err),
+                    parse_mode: 'HTML'
+                });
+            }
+            return;
+        }
+
         if (text.startsWith('!') || text.startsWith('.')) {
             keyword = text.substring(1).trim();
             
